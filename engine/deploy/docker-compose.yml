@@ -1,0 +1,123 @@
+# Orlint Verification Engine -- Sprint 5: real VPS, Caddy added.
+#
+# Three services now, per ARCHITECTURE.md SS2/SS13's full stack: caddy,
+# orlint-verification-engine, reacher. Only `caddy` publishes a port to the
+# host (80 for ACME HTTP-01 + redirect, 443 for real traffic) -- the Engine
+# no longer publishes 8000 directly (that was Sprint 3's local-validation-only
+# convenience, explicitly called out as temporary in that sprint's comment).
+# Everything else stays on the internal Docker network.
+#
+# Image choice: `reacherhq/backend:latest`, the maintained public image
+# (REACHER_TECHNICAL_REFERENCE.md SS3 -- the original
+# `reacherhq/check-if-email-exists` Docker Hub repo is deprecated; this is
+# its real replacement, same multi-stage build/entrypoint this document
+# already confirmed from source). Building from source ourselves
+# (ARCHITECTURE.md SS13's stated production plan) remains a possible later
+# hardening step, not required for this deployment.
+#
+# Reacher's port is never published to the host (ARCHITECTURE.md SS2/SS17)
+# -- `expose`, not `ports`, so it's reachable only from
+# orlint-verification-engine over the internal Docker network.
+
+services:
+  reacher:
+    # Pinned to the exact digest already running (2026-07-17 hardening
+    # pass), not `:latest` -- an unannounced upstream update (e.g. a
+    # bundled Chrome/chromedriver version bump) could otherwise change
+    # verification behavior with zero warning. Bump this deliberately,
+    # confirming the new digest's behavior, not by accident.
+    image: reacherhq/backend@sha256:cb73c2ee5bd684e014174aba64316d6cd567260f6c6c97fcda47de3fc95f7266
+    environment:
+      RCH__HTTP_HOST: 0.0.0.0
+      RCH__HEADER_SECRET: ${REACHER_HEADER_SECRET}
+      RCH__FROM_EMAIL: ${REACHER_FROM_EMAIL}
+      RCH__HELLO_NAME: ${REACHER_HELLO_NAME}
+      RCH__SMTP_TIMEOUT: ${REACHER_SMTP_TIMEOUT}
+    expose:
+      - "8080"
+    networks:
+      - internal
+    restart: unless-stopped
+    # 127.0.0.1, not localhost -- confirmed live (2026-07-17 hardening pass)
+    # that these minimal Alpine images resolve "localhost" to ::1 first,
+    # and Reacher only binds IPv4 (0.0.0.0:8080, no :::8080 listener), so
+    # a literal "localhost" healthcheck would falsely report unhealthy.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    # Real measured cost (2026-07-17 stress test): idle ~12-30MB, up to
+    # ~150MB per concurrent headless-Chrome verification. 900MB gives
+    # headroom for several concurrent Chrome instances while still
+    # bounding a runaway burst so it can't OOM the whole 1.6GB VPS and
+    # take reacher/engine/caddy down together.
+    mem_limit: 900m
+
+  orlint-verification-engine:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    environment:
+      ORLINT_API_KEY: ${ORLINT_API_KEY}
+      REACHER_INTERNAL_HOST: reacher
+      REACHER_INTERNAL_PORT: 8080
+      REACHER_SHARED_SECRET: ${REACHER_HEADER_SECRET}
+      ENGINE_MAX_RETRIES: ${ENGINE_MAX_RETRIES}
+    expose:
+      - "8000"
+    depends_on:
+      - reacher
+    networks:
+      - internal
+    restart: unless-stopped
+    # /healthz itself already returns 503 when reacher is unreachable
+    # (main.py) -- urlopen raises on non-2xx, so this correctly reports
+    # unhealthy for BOTH "engine crashed" and "engine up but reacher
+    # unreachable" without any extra logic here.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # Measured idle ~40MB; this is a single-worker uvicorn process with no
+    # unbounded per-request growth (Reacher calls are offloaded to a
+    # threadpool, not buffered in memory) -- 256MB is generous headroom.
+    mem_limit: 256m
+
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - orlint-verification-engine
+    networks:
+      - internal
+    restart: unless-stopped
+    # Caddy's admin API binds 127.0.0.1:2019 only (confirmed live) -- a
+    # real check of the running config, not just "process exists".
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    mem_limit: 200m
+
+networks:
+  internal:
+
+volumes:
+  # Caddy's automatic HTTPS certs live here -- a named volume so a
+  # container restart doesn't lose them and re-request from Let's Encrypt
+  # (real rate limits exist; losing this on every restart would be a real
+  # operational risk, not just a inconvenience).
+  caddy_data:
+  caddy_config:

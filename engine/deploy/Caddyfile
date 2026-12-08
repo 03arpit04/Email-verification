@@ -1,0 +1,18 @@
+# Orlint Verification Engine -- Sprint 5 Caddyfile.
+#
+# TLS termination only (ARCHITECTURE.md SS2) -- Caddy's automatic HTTPS
+# needs a real DNS name to request a Let's Encrypt cert against; it cannot
+# get one for a bare IP (SS13).
+#
+# Hostname is verify.plorder.com (changed 2026-07-17, same day as the
+# comacksgrow.com attempt -- operator has direct DNS control over
+# plorder.com at BigRock, unlike comacksgrow.com, so this is the domain
+# that actually got resolved end-to-end). Not verify.orlint.com as
+# originally planned in ARCHITECTURE.md SS13, and not verify.comacksgrow.com
+# as tried first. Functionally identical either way: Caddy just needs *a*
+# real hostname that resolves here, the domain itself carries no behavior
+# difference for this service.
+
+verify.plorder.com {
+	reverse_proxy orlint-verification-engine:8000
+}
